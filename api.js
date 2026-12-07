@@ -84,6 +84,7 @@ function ensureMonth(d) {
   for (const k of kids) {
     if (!k[1] || !dayKey(k[3])) continue; const id = k[0] + '|' + mk;
     if (bknown.has(id) || first(k[3]) > d) continue;
+    if (isArchived_(DB.kids.find(x => x[0] === k[0])) && dayKey(k[4]) && first(k[4]) < d) { const lastB = DB.bills.filter(b => b[2] === k[0]).sort((a, b) => String(a[1]).localeCompare(String(b[1]))).at(-1); if (!lastB || !(Number(lastB[19]) > 0)) continue; }
     const confirmed = ['Занимается', 'Пауза', 'Завершил'].includes(k[7]) && typeof k[6] === 'number' && k[6] >= 0 && (k[7] !== 'Завершил' || dayKey(k[4]));
     nb.push([id, d, k[0], k[1], k[2], k[3], k[4], k[5], k[6], confirmed ? 'Подтверждено' : 'Проверить', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, mk + '-10', '', k[11]]);
   }
@@ -208,7 +209,7 @@ function mobileBirthYear_(value) { if (value == null || value === '') return '';
 function mobileCard_(p) {
   const k = DB.kids.find(k => k[0] === p.child); if (!k) throw Error('Ребёнок не найден');
   const events = termsEvents_(k[0]), month = p.month || monthKey(todayKey()); mobileDate_(month, true);
-  return { id: k[0], name: k[1], start: dayKey(k[3]), birthYear: k[15] || '', parent: k[9] || '', phone: String(k[8] || ''), note: k[14] || '', revision: cardRevision_(k), currentGroup: termsAt_(k, monthKey(todayKey())).group, month, terms: termsAt_(k, month), history: events.map(e => e.after), lastMonth: events.at(-1)?.after.month || '', opening: k[10], openingState: k[11] || 'Не сверено', payments: mobilePayments_({ child: k[0] }).slice(0, 12) };
+  return { id: k[0], name: k[1], start: dayKey(k[3]), birthYear: k[15] || '', parent: k[9] || '', phone: String(k[8] || ''), note: k[14] || '', revision: cardRevision_(k), currentGroup: termsAt_(k, monthKey(todayKey())).group, month, terms: termsAt_(k, month), history: events.map(e => e.after), lastMonth: events.at(-1)?.after.month || '', opening: k[10], openingState: k[11] || 'Не сверено', archived: isArchived_(k), archivedAt: k[17] || '', payments: mobilePayments_({ child: k[0] }).slice(0, 12) };
 }
 function mobileContacts_(p) {
   const k = DB.kids.find(k => k[0] === p.child); if (!k) throw Error('Ребёнок не найден');
@@ -234,7 +235,8 @@ function mobileTerms_(p) {
   const k = DB.kids.find(k => k[0] === p.child); if (!k) throw Error('Ребёнок не найден');
   let t; const events = termsEvents_(p.child), previous = events.find(e => e.after.requestId === p.requestId);
   try {
-    if (!/^E-[a-f0-9-]{36}$/.test(p.requestId || '')) throw Error('Обновите форму'); mobileDate_(p.month, true);
+    if (!/^E-[a-f0-9-]{36}$/.test(p.requestId || '')) throw Error('Обновите форму');
+    if (isArchived_(k)) throw Error('Ребёнок в архиве. Сначала верните его из архива.'); mobileDate_(p.month, true);
     if (!DB.groups.some(g => g[1] === p.group && g[5] === 'Да')) throw Error('Выберите действующую группу');
     if (!PLANS.includes(p.plan)) throw Error('Выберите тариф / льготу'); const tariff = p.plan === 'Обычная' ? Number(p.tariff) : 0;
     if (p.tariff == null || p.tariff === '' || !Number.isFinite(tariff) || tariff < 0 || tariff > 1000000 || Math.abs(tariff * 100 - Math.round(tariff * 100)) > 0.00001) throw Error('Проверьте полный месячный тариф');
@@ -307,11 +309,114 @@ function mobileMoveSession_(p) {
   audit('Перенос занятия', s[0], before, p.date); return { message: 'Занятие перенесено на ' + p.date + '. Оплата считается по исходному месяцу.' };
 }
 
-const MUTATING = new Set(['addChild', 'contacts', 'terms', 'opening', 'visitsBatch', 'bulkVisit', 'bulkClear', 'payment', 'cancelPayment', 'month', 'illness', 'moveSession', 'finance']);
+
+// ---------- Группы (v1.1) ----------
+const DAYS = ['ПН', 'ВТ', 'СР', 'ЧТ', 'ПТ', 'СБ', 'ВС'];
+function daysLabel(list) { return list.map(n => DAYS[n - 1]).join(' '); }
+function existingMonthsFrom_(from) { return [...new Set(DB.bills.map(b => monthKey(b[1])))].filter(m => m && m >= from).sort(); }
+function activeKidsIn_(name) { const m = monthKey(todayKey()); return DB.kids.filter(k => !isArchived_(k) && termsAt_(k, m).group === name); }
+function mobileGroups_() {
+  return DB.groups.map(g => ({ id: g[0], name: g[1], days: String(g[2]).split(',').map(Number).filter(Boolean), time: String(g[3] || ''), coach: String(g[4] || ''), active: g[5] === 'Да', kids: activeKidsIn_(g[1]).length }));
+}
+function groupInput_(p) {
+  const name = String(p.name || '').trim().replace(/\s+/g, ' '), time = String(p.time || '').trim(), coach = String(p.coach || '').trim();
+  if (name.length < 3 || name.length > 120) throw Error('Укажите название группы (от 3 символов)');
+  if (!/^\d{2}:\d{2}$/.test(time)) throw Error('Укажите время занятия');
+  if (coach.length > 100) throw Error('Слишком длинное имя тренера');
+  return { name, time, coach };
+}
+function mobileAddGroup_(p) {
+  let q, days;
+  try {
+    q = groupInput_(p); days = [...new Set((p.days || []).map(Number))].filter(n => n >= 1 && n <= 7).sort();
+    if (!days.length) throw Error('Выберите хотя бы один день недели');
+    if (DB.groups.some(g => g[1].toLowerCase() === q.name.toLowerCase())) throw Error('Группа с таким названием уже есть');
+  } catch (e) { return { rejected: true, message: e.message }; }
+  const num = Math.max(0, ...DB.groups.map(g => Number(String(g[0]).replace(/\D/g, '')) || 0)) + 1, id = 'G' + pad(num);
+  DB.groups.push([id, q.name, days.join(','), q.time, q.coach, 'Да']); touch();
+  audit('Новая группа', id, '', q.name);
+  const months = existingMonthsFrom_(monthKey(todayKey())); for (const m of months) ensureMonth(m + '-01');
+  return { message: 'Группа создана: ' + q.name + (months.length ? '. Занятия добавлены в расписание: ' + months.join(', ') : '. Занятия появятся после «Создать / обновить месяц»') };
+}
+function mobileEditGroup_(p) {
+  const g = DB.groups.find(g => g[0] === p.id); if (!g) throw Error('Группа не найдена');
+  let q; try { q = groupInput_(p); if (q.name !== g[1] && DB.groups.some(x => x !== g && x[1].toLowerCase() === q.name.toLowerCase())) throw Error('Группа с таким названием уже есть'); } catch (e) { return { rejected: true, message: e.message }; }
+  const old = g[1], today = todayKey();
+  if (q.name !== old) {
+    const ren = v => v === old ? q.name : v;
+    for (const k of DB.kids) k[2] = ren(k[2]);
+    for (const b of DB.bills) b[4] = ren(b[4]);
+    for (const s of DB.sessions) s[2] = ren(s[2]);
+    for (const v of DB.visits) v[4] = ren(v[4]);
+    for (const r of DB.audit) if (r[1] === TERMS_ACTION) for (const i of [3, 4]) { try { const o = JSON.parse(r[i]); if (o.group === old) { o.group = q.name; r[i] = JSON.stringify(o); } } catch (e) { } }
+    g[1] = q.name;
+  }
+  g[3] = q.time; g[4] = q.coach;
+  for (const s of DB.sessions) if (s[2] === g[1] && dayKey(s[4]) >= today) { s[5] = q.time; s[6] = q.coach; }
+  touch(); audit('Изменена группа', g[0], old, q.name + ' · ' + q.time + ' · ' + q.coach);
+  return { message: 'Группа сохранена' + (q.name !== old ? '. Название обновлено у всех детей и в истории.' : '') };
+}
+function mobileGroupActive_(p) {
+  const g = DB.groups.find(g => g[0] === p.id); if (!g) throw Error('Группа не найдена');
+  if (p.active) {
+    g[5] = 'Да'; touch(); audit('Группа возвращена', g[0], 'Нет', 'Да');
+    for (const m of existingMonthsFrom_(monthKey(todayKey()))) ensureMonth(m + '-01');
+    return { message: 'Группа снова действует: ' + g[1] };
+  }
+  const kids = activeKidsIn_(g[1]);
+  if (kids.length) return { rejected: true, message: 'В группе ещё ' + kids.length + ' детей. Сначала переведите их в другую группу или уберите в архив.' };
+  const marked = new Set(DB.visits.filter(v => v[6]).map(v => v[2])), today = todayKey(), before = DB.sessions.length;
+  DB.sessions = DB.sessions.filter(s => !(s[2] === g[1] && dayKey(s[4]) > today && !marked.has(s[0])));
+  g[5] = 'Нет'; touch(); audit('Группа скрыта', g[0], 'Да', 'Нет');
+  return { message: 'Группа скрыта: ' + g[1] + '. Будущих занятий удалено: ' + (before - DB.sessions.length) + '. История сохранена.' };
+}
+
+// ---------- Архив детей (v1.1) ----------
+// Столбцы 16–17 карточки: «Архив» и дата последнего занятия.
+function isArchived_(k) { return k[16] === 'Архив'; }
+function mobileArchive_(p) {
+  const k = DB.kids.find(k => k[0] === p.child); if (!k) throw Error('Ребёнок не найден');
+  if (isArchived_(k)) return { message: 'Ребёнок уже в архиве' };
+  try { mobileDate_(p.date); } catch (e) { return { rejected: true, message: 'Укажите дату последнего занятия' }; }
+  if (p.date < dayKey(k[3])) return { rejected: true, message: 'Дата раньше начала занятий (' + dayKey(k[3]) + ')' };
+  const sessions = new Map(DB.sessions.map(s => [s[0], s]));
+  const later = DB.visits.filter(v => v[1] === k[0] && v[6] && sessions.get(v[2]) && dayKey(sessions.get(v[2])[3]) > p.date);
+  if (later.length) return { rejected: true, message: 'После ' + p.date + ' у ребёнка есть отметки (' + later.length + '). Уберите их или выберите более позднюю дату.' };
+  const month = monthKey(p.date), events = termsEvents_(k[0]);
+  if (events.length && events.at(-1).after.month > month) return { rejected: true, message: 'На ' + events.at(-1).after.month + ' уже запланированы новые условия. Выберите дату не раньше этого месяца.' };
+  const cur = termsAt_(k, month), t = { requestId: 'E-' + uuid(), month, group: cur.group, end: p.date, plan: cur.plan, tariff: cur.tariff, status: 'Завершил' };
+  audit(TERMS_ACTION, k[0], JSON.stringify(cur), JSON.stringify(t));
+  k[16] = 'Архив'; k[17] = p.date; audit('В архив', k[0], '', 'Последнее занятие ' + p.date);
+  recalc();
+  // Пустые начисления после ухода (без долга, аванса и оплат) убираем, чтобы ребёнок не висел в отчётах.
+  const before = DB.bills.length;
+  DB.bills = DB.bills.filter(b => !(b[2] === k[0] && monthKey(b[1]) > month && !(Number(b[19]) > 0) && !(Number(b[20]) > 0) && !(Number(b[16]) > 0)));
+  if (DB.bills.length !== before) { touch(); recalc(); }
+  return { message: k[1] + ' в архиве. Последнее занятие: ' + p.date + '. Начисления после этой даты не делаются; долг, если есть, остаётся в отчётах.' };
+}
+function mobileUnarchive_(p) {
+  const k = DB.kids.find(k => k[0] === p.child); if (!k) throw Error('Ребёнок не найден');
+  if (!isArchived_(k)) return { message: 'Ребёнок не в архиве' };
+  const events = termsEvents_(k[0]), month = [monthKey(todayKey()), events.at(-1)?.after.month || ''].sort().pop();
+  const cur = termsAt_(k, month), t = { requestId: 'E-' + uuid(), month, group: cur.group, end: '', plan: cur.plan, tariff: cur.tariff, status: 'Занимается' };
+  if (!DB.groups.some(g => g[1] === t.group && g[5] === 'Да')) return { rejected: true, message: 'Прежняя группа скрыта. Верните группу или после возврата измените группу в карточке.' };
+  audit(TERMS_ACTION, k[0], JSON.stringify(cur), JSON.stringify(t));
+  k[16] = ''; k[17] = ''; audit('Из архива', k[0], '', 'С ' + month);
+  ensureMonth(month + '-01'); recalc();
+  return { message: k[1] + ' снова занимается с ' + month + '. Проверьте группу и тариф в карточке.' };
+}
+
+const MUTATING = new Set(['addChild', 'contacts', 'terms', 'opening', 'visitsBatch', 'bulkVisit', 'bulkClear', 'payment', 'cancelPayment', 'month', 'illness', 'moveSession', 'finance', 'addGroup', 'editGroup', 'groupActive', 'archive', 'unarchive']);
 function clubApi(action, p) {
   p = p || {}; if (!DB) throw Error('Данные не загружены'); touch();
-  if (action === 'start') return { user: 'local', today: todayKey(), month: monthKey(todayKey()), groups: DB.groups.filter(g => g[5] === 'Да').map(g => ({ id: g[0], name: g[1] })), children: DB.kids.map(k => ({ id: k[0], name: k[1], group: termsAt_(k, monthKey(todayKey())).group })).sort((a, b) => a.name.localeCompare(b.name, 'ru')) };
+  if (action === 'start') return { user: 'local', today: todayKey(), month: monthKey(todayKey()), groups: DB.groups.filter(g => g[5] === 'Да').map(g => ({ id: g[0], name: g[1] })), children: DB.kids.map(k => ({ id: k[0], name: k[1], group: termsAt_(k, monthKey(todayKey())).group, archived: isArchived_(k) })).sort((a, b) => a.name.localeCompare(b.name, 'ru')) };
   if (action === 'card') return mobileCard_(p);
+  if (action === 'groups') return mobileGroups_();
+  if (action === 'addGroup') return mobileAddGroup_(p);
+  if (action === 'editGroup') return mobileEditGroup_(p);
+  if (action === 'groupActive') return mobileGroupActive_(p);
+  if (action === 'archive') return mobileArchive_(p);
+  if (action === 'unarchive') return mobileUnarchive_(p);
   if (action === 'contacts') return mobileContacts_(p);
   if (action === 'opening') return mobileOpening_(p);
   if (action === 'terms') return mobileTerms_(p);
